@@ -41,6 +41,7 @@
 #include "bootutil/fault_injection_hardening.h"
 
 #include "mcuboot_config/mcuboot_config.h"
+#include "bootutil/bootutil_log.h"
 
 #ifdef MCUBOOT_ENC_IMAGES
 #include "bootutil/enc_key.h"
@@ -51,12 +52,19 @@
 #if defined(MCUBOOT_SIGN_EC256)
 #include "mbedtls/ecdsa.h"
 #endif
+#if defined(MCUBOOT_TELINK_PARALLEL_VERIFY)
+#include "bootutil/crypto/ecdsa.h"
+#endif
+
 #if defined(MCUBOOT_ENC_IMAGES) || defined(MCUBOOT_SIGN_RSA) || \
     defined(MCUBOOT_SIGN_EC256)
 #include "mbedtls/asn1.h"
 #endif
 
 #include "bootutil_priv.h"
+#if defined(MCUBOOT_TELINK_PARALLEL_VERIFY)
+BOOT_LOG_MODULE_DECLARE(mcuboot);
+#endif
 
 #ifndef MCUBOOT_SIGN_PURE
 /*
@@ -470,6 +478,14 @@ static const uint16_t allowed_unprot_tlvs[] = {
 };
 #endif
 
+#if defined(MCUBOOT_TELINK_PARALLEL_VERIFY)
+extern int telink_tlx_sha_ecdsa_verify_parallel(uint32_t img_addr, uint32_t img_size,
+                                                const uint8_t *pub_key,
+                                                const uint8_t *sig,
+                                                const uint8_t *ref_hash);
+extern int telink_tlx_get_computed_hash(uint8_t *out, size_t out_len);
+#endif  /* MCUBOOT_TELINK_PARALLEL_VERIFY */
+
 /*
  * Verify the integrity of the image.
  * Return non-zero if image could not be validated/does not validate.
@@ -511,6 +527,13 @@ bootutil_img_validate(struct boot_loader_state *state,
     uint8_t hash[IMAGE_HASH_SIZE];
 #endif
     int rc = 0;
+#if defined(MCUBOOT_TELINK_PARALLEL_VERIFY)
+    uint8_t raw_sig[SIG_BUF_SIZE];
+    uint8_t *pk, *pk_end;
+    bootutil_ecdsa_context ctx;
+#else
+#endif
+
     FIH_DECLARE(fih_rc, FIH_FAILURE);
 #ifdef MCUBOOT_HW_ROLLBACK_PROT
     fih_int security_cnt = fih_int_encode(INT_MAX);
@@ -523,15 +546,24 @@ bootutil_img_validate(struct boot_loader_state *state,
     rc = bootutil_img_hash(state, hdr, fap, tmp_buf, tmp_buf_sz, hash, seed, seed_len,
                            start_offset);
 #else
+    #ifndef MCUBOOT_TELINK_PARALLEL_VERIFY
+
     rc = bootutil_img_hash(state, hdr, fap, tmp_buf, tmp_buf_sz, hash, seed, seed_len);
+
+    #else   /* MCUBOOT_TELINK_PARALLEL_VERIFY */
+    rc = 0;
+    #endif  /* MCUBOOT_TELINK_PARALLEL_VERIFY */
 #endif
     if (rc) {
         goto out;
     }
 
+#ifndef MCUBOOT_TELINK_PARALLEL_VERIFY
     if (out_hash) {
         memcpy(out_hash, hash, IMAGE_HASH_SIZE);
     }
+#endif  /* MCUBOOT_TELINK_PARALLEL_VERIFY */
+
 #endif
 
 #if defined(MCUBOOT_SIGN_PURE)
@@ -606,6 +638,8 @@ bootutil_img_validate(struct boot_loader_state *state,
                 goto out;
             }
 
+        #ifndef MCUBOOT_TELINK_PARALLEL_VERIFY
+
             FIH_CALL(boot_fih_memequal, fih_rc, hash, buf, sizeof(hash));
             if (FIH_NOT_EQ(fih_rc, FIH_SUCCESS)) {
                 FIH_SET(fih_rc, FIH_FAILURE);
@@ -613,6 +647,9 @@ bootutil_img_validate(struct boot_loader_state *state,
             }
 
             image_hash_valid = 1;
+        #else   /* MCUBOOT_TELINK_PARALLEL_VERIFY */
+            memcpy(hash, buf, len);
+        #endif /* MCUBOOT_TELINK_PARALLEL_VERIFY */
             break;
         }
 #endif /* defined(EXPECTED_HASH_TLV) && !defined(MCUBOOT_SIGN_PURE) */
@@ -663,8 +700,96 @@ bootutil_img_validate(struct boot_loader_state *state,
                 goto out;
             }
 #ifndef MCUBOOT_SIGN_PURE
+        #ifndef MCUBOOT_TELINK_PARALLEL_VERIFY
             FIH_CALL(bootutil_verify_sig, valid_signature, hash, sizeof(hash),
                                                            buf, len, key_id);
+        #else   /* !(MCUBOOT_TELINK_PARALLEL_VERIFY) */
+            /*
+             * Convert the signature to the raw format expected by the driver and
+             * run the parallel verification once. A return value of 0 means the
+             * recomputed hash equals the reference hash and the signature is valid.
+             */
+            if (bootutil_decode_sig(raw_sig, buf, (buf + len))) {
+                rc = -1;
+                goto out;
+            }
+
+            /* call parallel verify */
+            /* The embedded public key is DER, the driver takes raw x||y (64 B):
+             * drop the 0x04 prefix.
+             */
+            pk      = (uint8_t *)bootutil_keys[key_id].key;
+            pk_end  = pk + *bootutil_keys[key_id].len;
+            if (bootutil_ecdsa_parse_public_key(&ctx, &pk, pk_end) || pk[0] != 0x04) {
+                BOOT_LOG_ERR("parallel: DER public key decode/prefix failed");
+                rc = -1;
+                goto out;
+            }
+            pk++;
+
+            BOOT_LOG_INF("parallel: verifying 0x%x (%u bytes) with the PKE/HASH engines",
+                         (unsigned int)(CONFIG_FLASH_BASE_ADDRESS + flash_area_get_off(fap)),
+                         (unsigned int)(hdr->ih_hdr_size + hdr->ih_img_size +
+                                        hdr->ih_protect_tlv_size));
+            rc = telink_tlx_sha_ecdsa_verify_parallel(
+                    CONFIG_FLASH_BASE_ADDRESS + flash_area_get_off(fap),
+                    hdr->ih_hdr_size + hdr->ih_img_size + hdr->ih_protect_tlv_size,
+                    pk, raw_sig, hash);
+
+            /* XIP has been restored by the driver before any logging here. */
+            BOOT_LOG_INF("parallel: hardware verification %s (rc=0x%x)",
+                         (rc == 0) ? "succeeded" : "failed", (unsigned int)rc);
+            if (rc == 0) {
+                image_hash_valid = 1;
+                FIH_SET(valid_signature, FIH_SUCCESS);
+                FIH_SET(fih_rc, FIH_SUCCESS);
+                if (out_hash)
+                    (void)telink_tlx_get_computed_hash(out_hash, IMAGE_HASH_SIZE);
+            }
+            else{
+                uint8_t sw_hash[IMAGE_HASH_SIZE];
+
+                BOOT_LOG_WRN("parallel: hardware verification failed, falling back to software");
+
+                /* Software fallback when the hardware path fails.
+                 * The parallel driver skips the software SHA256 entirely, so the only
+                 * image hash comes from the hardware; without this fallback a single
+                 * hardware error would make the image invalid forever and brick a
+                 * single-slot device. Re-run the standard MCUboot path: recompute the
+                 * hash, compare it with the TLV reference and verify the signature in
+                 * software. The image is valid only if all three pass.
+                 * sw_hash must not reuse hash[]: in parallel mode hash[] holds the
+                 * reference hash from the TLV, still needed below for the comparison
+                 * and the signature check.
+                 */
+#if defined(MCUBOOT_SWAP_USING_OFFSET) && defined(MCUBOOT_SERIAL_RECOVERY)
+                rc = bootutil_img_hash(state, hdr, fap, tmp_buf, tmp_buf_sz,
+                                       sw_hash, seed, seed_len, start_offset);
+#else
+                rc = bootutil_img_hash(state, hdr, fap, tmp_buf, tmp_buf_sz,
+                                       sw_hash, seed, seed_len);
+#endif
+                if (rc) {
+                    goto out;
+                }
+                FIH_CALL(boot_fih_memequal, fih_rc, hash, sw_hash, sizeof(sw_hash));
+                if (FIH_NOT_EQ(fih_rc, FIH_SUCCESS)) {
+                    FIH_SET(fih_rc, FIH_FAILURE);
+                    goto out;
+                }
+                if (out_hash) {
+                    memcpy(out_hash, sw_hash, IMAGE_HASH_SIZE);
+                }
+                FIH_CALL(bootutil_verify_sig, valid_signature, hash, sizeof(hash),
+                         buf, len, key_id);
+                if (FIH_NOT_EQ(valid_signature, FIH_SUCCESS)) {
+                    FIH_SET(fih_rc, FIH_FAILURE);
+                    goto out;
+                }
+                BOOT_LOG_INF("parallel: software fallback succeeded");
+                image_hash_valid = 1;
+            }
+        #endif  /* MCUBOOT_TELINK_PARALLEL_VERIFY */
 #else
             /* Directly check signature on the image, by using the mapping of
              * a device to memory. The pointer is beginning of image in flash,
